@@ -102,6 +102,24 @@ A F10-STORY-003 usa as mesmas filas, roles e prefixos da conversão de áudio. H
 
 Com vídeo F10 habilitado, o orçamento por réplica soma dois estágios de até 1.012.000.000 bytes, um vídeo F08 de até 500.000.000 bytes e um áudio F08 de até 50.000.000 bytes. A verificação de uma saída ocupa uma das duas vagas do estágio. O Compose disponibiliza tmpfs gravável de 3 GiB. Garanta pelo menos 3 GiB livres no diretório temporário da tarefa publicada e confira o uso de memória e espaço com a carga representativa.
 
+## Entrega privada de variantes da galeria
+
+O [template da mídia](config/media/photo-submissions.template.json) mantém a distribuição privada junto às políticas do bucket e da chave KMS. `EnableGalleryDelivery` começa com `false`. Para ativar após validar a F10 no ambiente, use `EnableGalleryDelivery=true` e informe em `GalleryTrustedKeyGroupId` o ID do key group do CloudFront dedicado ao ambiente. Inclua as origens HTTPS da interface em `UiOrigins`. A distribuição de capas usa sua própria configuração. [Especificação da F11](../scrapbook-docs/F11-galeria-e-reproducao/spec.md)
+
+| Configuração publicada | Valor |
+| --- | --- |
+| `GalleryMedia__Origin` na API | Saída `GalleryMediaOrigin` da stack. |
+| `GalleryMedia__Bucket` na API | Saída `MediaBucketName` da stack. |
+| `GalleryMedia__KeyPairId` na API | ID da chave pública ativa no key group da galeria. |
+| `GalleryMedia__PrivateKeyPem` na API | Chave privada RSA-2048 em PEM, injetada pelo campo `secrets` do contêiner ECS a partir de um segredo gerenciado. |
+| `VITE_GALLERY_MEDIA_ORIGIN` no build da UI | A mesma origem HTTPS de `GalleryMediaOrigin`, sem caminho, consulta ou barra final. |
+
+O CloudFront exige assinatura do cliente e usa SigV4 no OAC para acessar a versão exata no S3. O bucket concede `s3:GetObjectVersion` à distribuição do ambiente, e a chave de mídia concede `kms:Decrypt` com o contexto do objeto. Ambos limitam o acesso a `submissions/derived/` e `submissions/transcode-output/`. A distribuição encaminha `versionId` com cache de borda desabilitado. A política de resposta define `Cache-Control: no-store` e CORS para as origens aprovadas em `GET` e `HEAD`, inclusive um único intervalo de bytes. Mantenha os logs de acesso da distribuição desabilitados para preservar URLs e caminhos de objeto. [OAC e SSE-KMS](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html) · [Range GET](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/RangeGETs.html)
+
+Na rotação, adicione a nova chave pública ao mesmo key group e aguarde a propagação. Associe o ID da chave e a versão correspondente do segredo na mesma revisão da tarefa. Após substituir as réplicas e aguardar 120 s desde a última emissão pela chave anterior, remova a chave anterior do grupo. Para pausar novas concessões, remova as quatro configurações `GalleryMedia__` das réplicas. `EnableGalleryDelivery=false` remove a distribuição e suas permissões de leitura da stack. [Rotação de chaves do CloudFront](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-trusted-signers.html)
+
+Em homologação, confira com variantes sintéticas o `GET` e o `HEAD` da versão assinada, o `206` de um `GET` com Range, o CORS e o `no-store`. Confirme a recusa de URL anônima, alterada ou expirada, de leitura direta no S3 e de leitura fora dos prefixos autorizados. Registre somente resultados sanitizados. A validação local dos templates usa `python3 -B -m unittest discover -s tests -v`.
+
 ## Operação de recuperação de mídias
 
 Aplique a geração Liquibase `f10-story-004-media-recovery` antes de executar o modo operacional e use um login exclusivo com a role `scrapbook_media_operator`. O processo `media-recover` começa desabilitado. O limite da varredura histórica é o instante UTC da primeira ativação da F10. Mantenha esse instante nas retomadas. [Procedimento e critérios](../scrapbook-docs/F10-processamento-de-midias/dev-back/f10-story-004.md)
