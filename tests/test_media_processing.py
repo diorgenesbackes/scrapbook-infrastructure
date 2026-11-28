@@ -108,7 +108,7 @@ class MediaProcessingTemplateTests(unittest.TestCase):
     def test_photo_stack_delegates_encryption_for_derived_paths(self):
         photo = json.loads((CONFIG / "photo-submissions.template.json").read_text(encoding="utf-8"))
         key_policy = photo["Resources"]["MediaEncryptionKey"]["Properties"]["KeyPolicy"]["Statement"]
-        grant, = [statement for statement in key_policy if statement["Sid"] == "DelegateMediaEncryptionThroughS3"]
+        grant, = [statement for statement in key_policy if statement.get("Sid") == "DelegateMediaEncryptionThroughS3"]
         context = grant["Condition"]["StringLike"]["kms:EncryptionContext:aws:s3:arn"]
         self.assertIn({"Fn::Sub": "arn:${AWS::Partition}:s3:::${BucketName}/submissions/derived/*"}, context)
         self.assertEqual(
