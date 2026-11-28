@@ -1,6 +1,6 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "Recepção privada e versionada de fotos da F08",
+  "Description": "Recepção privada e versionada de mídia e entrega das variantes da galeria",
   "Parameters": {
     "BucketName": {
       "Type": "String",
@@ -28,6 +28,17 @@
       "Type": "String",
       "AllowedValues": ["true", "false"],
       "Default": "false"
+    },
+    "EnableGalleryDelivery": {
+      "Type": "String",
+      "AllowedValues": ["true", "false"],
+      "Default": "false"
+    },
+    "GalleryTrustedKeyGroupId": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "[A-Za-z0-9-]{0,64}",
+      "Description": "ID do key group do CloudFront dedicado à galeria deste ambiente"
     }
   },
   "Rules": {
@@ -38,13 +49,104 @@
           "AssertDescription": "A role operacional de redrive deve ser distinta da role de execução."
         }
       ]
+    },
+    "RequireGalleryTrustedKeyGroup": {
+      "RuleCondition": {"Fn::Equals": [{"Ref": "EnableGalleryDelivery"}, "true"]},
+      "Assertions": [
+        {
+          "Assert": {"Fn::Not": [{"Fn::Equals": [{"Ref": "GalleryTrustedKeyGroupId"}, ""]}]},
+          "AssertDescription": "A entrega privada exige o ID do key group da galeria."
+        }
+      ]
     }
   },
   "Conditions": {
     "PhotoIngestionEnabled": {"Fn::Equals": [{"Ref": "EnablePhotoIngestion"}, "true"]},
-    "PhotoReceiptRedriveEnabled": {"Fn::Not": [{"Fn::Equals": [{"Ref": "RedriveOperatorRoleName"}, ""]}]}
+    "PhotoReceiptRedriveEnabled": {"Fn::Not": [{"Fn::Equals": [{"Ref": "RedriveOperatorRoleName"}, ""]}]},
+    "GalleryDeliveryEnabled": {"Fn::Equals": [{"Ref": "EnableGalleryDelivery"}, "true"]}
   },
   "Resources": {
+    "GalleryOriginAccessControl": {
+      "Type": "AWS::CloudFront::OriginAccessControl",
+      "Condition": "GalleryDeliveryEnabled",
+      "Properties": {
+        "OriginAccessControlConfig": {
+          "Name": {"Fn::Sub": "${NamePrefix}-gallery-oac"},
+          "OriginAccessControlOriginType": "s3",
+          "SigningBehavior": "always",
+          "SigningProtocol": "sigv4"
+        }
+      }
+    },
+    "GalleryOriginRequestPolicy": {
+      "Type": "AWS::CloudFront::OriginRequestPolicy",
+      "Condition": "GalleryDeliveryEnabled",
+      "Properties": {
+        "OriginRequestPolicyConfig": {
+          "Name": {"Fn::Sub": "${NamePrefix}-gallery-origin"},
+          "CookiesConfig": {"CookieBehavior": "none"},
+          "HeadersConfig": {"HeaderBehavior": "none"},
+          "QueryStringsConfig": {"QueryStringBehavior": "whitelist", "QueryStrings": ["versionId"]}
+        }
+      }
+    },
+    "GalleryResponseHeadersPolicy": {
+      "Type": "AWS::CloudFront::ResponseHeadersPolicy",
+      "Condition": "GalleryDeliveryEnabled",
+      "Properties": {
+        "ResponseHeadersPolicyConfig": {
+          "Name": {"Fn::Sub": "${NamePrefix}-gallery-viewer"},
+          "CorsConfig": {
+            "AccessControlAllowCredentials": false,
+            "AccessControlAllowHeaders": {"Items": ["Range"]},
+            "AccessControlAllowMethods": {"Items": ["GET", "HEAD"]},
+            "AccessControlAllowOrigins": {"Items": {"Ref": "UiOrigins"}},
+            "AccessControlExposeHeaders": {"Items": ["Accept-Ranges", "Content-Range"]},
+            "OriginOverride": true
+          },
+          "CustomHeadersConfig": {
+            "Items": [{"Header": "Cache-Control", "Override": true, "Value": "no-store"}]
+          },
+          "SecurityHeadersConfig": {
+            "ContentTypeOptions": {"Override": true},
+            "ReferrerPolicy": {"Override": true, "ReferrerPolicy": "no-referrer"}
+          }
+        }
+      }
+    },
+    "GalleryDistribution": {
+      "Type": "AWS::CloudFront::Distribution",
+      "Condition": "GalleryDeliveryEnabled",
+      "Properties": {
+        "DistributionConfig": {
+          "Enabled": true,
+          "Comment": {"Fn::Sub": "${NamePrefix} - entrega privada das variantes da galeria"},
+          "ViewerCertificate": {"CloudFrontDefaultCertificate": true},
+          "Origins": [
+            {
+              "Id": "GalleryMedia",
+              "DomainName": {"Fn::Sub": "${BucketName}.s3.${AWS::Region}.${AWS::URLSuffix}"},
+              "OriginAccessControlId": {"Fn::GetAtt": ["GalleryOriginAccessControl", "Id"]},
+              "S3OriginConfig": {"OriginAccessIdentity": ""}
+            }
+          ],
+          "DefaultCacheBehavior": {
+            "TargetOriginId": "GalleryMedia",
+            "ViewerProtocolPolicy": "https-only",
+            "TrustedKeyGroups": [{"Ref": "GalleryTrustedKeyGroupId"}],
+            "AllowedMethods": ["GET", "HEAD"],
+            "CachedMethods": ["GET", "HEAD"],
+            "CachePolicyId": "4135ea2d-6df8-44a3-9df3-4b5a84be39ad",
+            "OriginRequestPolicyId": {"Ref": "GalleryOriginRequestPolicy"},
+            "ResponseHeadersPolicyId": {"Ref": "GalleryResponseHeadersPolicy"}
+          },
+          "CustomErrorResponses": [
+            {"ErrorCode": 403, "ErrorCachingMinTTL": 0},
+            {"ErrorCode": 404, "ErrorCachingMinTTL": 0}
+          ]
+        }
+      }
+    },
     "MediaEncryptionKey": {
       "Type": "AWS::KMS::Key",
       "DeletionPolicy": "Retain",
@@ -95,6 +197,30 @@
                   ]
                 }
               }
+            },
+            {
+              "Fn::If": [
+                "GalleryDeliveryEnabled",
+                {
+                  "Sid": "DecryptGalleryVariants",
+                  "Effect": "Allow",
+                  "Principal": {"Service": "cloudfront.amazonaws.com"},
+                  "Action": "kms:Decrypt",
+                  "Resource": "*",
+                  "Condition": {
+                    "ArnEquals": {
+                      "aws:SourceArn": {"Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${GalleryDistribution}"}
+                    },
+                    "StringLike": {
+                      "kms:EncryptionContext:aws:s3:arn": [
+                        {"Fn::Sub": "arn:${AWS::Partition}:s3:::${BucketName}/submissions/derived/*"},
+                        {"Fn::Sub": "arn:${AWS::Partition}:s3:::${BucketName}/submissions/transcode-output/*"}
+                      ]
+                    }
+                  }
+                },
+                {"Ref": "AWS::NoValue"}
+              ]
             }
           ]
         }
@@ -376,6 +502,27 @@
                 {"Fn::Sub": "${MediaBucket.Arn}/*"}
               ],
               "Condition": {"Bool": {"aws:SecureTransport": "false", "aws:PrincipalIsAWSService": "false"}}
+            },
+            {
+              "Fn::If": [
+                "GalleryDeliveryEnabled",
+                {
+                  "Sid": "ReadGalleryVariantVersions",
+                  "Effect": "Allow",
+                  "Principal": {"Service": "cloudfront.amazonaws.com"},
+                  "Action": "s3:GetObjectVersion",
+                  "Resource": [
+                    {"Fn::Sub": "${MediaBucket.Arn}/submissions/derived/*"},
+                    {"Fn::Sub": "${MediaBucket.Arn}/submissions/transcode-output/*"}
+                  ],
+                  "Condition": {
+                    "ArnEquals": {
+                      "aws:SourceArn": {"Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${GalleryDistribution}"}
+                    }
+                  }
+                },
+                {"Ref": "AWS::NoValue"}
+              ]
             }
           ]
         }
@@ -464,6 +611,10 @@
     "MediaBucketName": {"Value": {"Ref": "MediaBucket"}},
     "MediaEncryptionKeyArn": {"Value": {"Fn::GetAtt": ["MediaEncryptionKey", "Arn"]}},
     "ReceiptQueueUrl": {"Value": {"Ref": "ReceiptQueue"}},
-    "BrowserUploadOrigin": {"Value": {"Fn::Sub": "https://${MediaBucket.RegionalDomainName}"}}
+    "BrowserUploadOrigin": {"Value": {"Fn::Sub": "https://${MediaBucket.RegionalDomainName}"}},
+    "GalleryMediaOrigin": {
+      "Condition": "GalleryDeliveryEnabled",
+      "Value": {"Fn::Sub": "https://${GalleryDistribution.DomainName}"}
+    }
   }
 }
